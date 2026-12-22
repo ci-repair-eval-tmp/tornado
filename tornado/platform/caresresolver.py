@@ -66,18 +66,7 @@ class CaresResolver(Resolver):
         if is_valid_ip(host):
             addresses = [host]
         else:
-            # gethostbyname doesn't take callback as a kwarg
-            fut = Future()  # type: Future[Tuple[Any, Any]]
-            self.channel.gethostbyname(
-                host, family, lambda result, error: fut.set_result((result, error))
-            )
-            result, error = yield fut
-            if error:
-                raise OSError(
-                    "C-Ares returned error %s: %s while resolving %s"
-                    % (error, pycares.errno.strerror(error), host)
-                )
-            addresses = result.addresses
+            addresses = yield self._resolve_name(host, family)
         addrinfo = []
         for address in addresses:
             if "." in address:
@@ -92,3 +81,66 @@ class CaresResolver(Resolver):
                 )
             addrinfo.append((typing.cast(int, address_family), (address, port)))
         return addrinfo
+
+    @gen.coroutine
+    def _resolve_name(self, host: str, family: int) -> "Generator[Any, Any, List[str]]":
+        # Older versions of pycares provide gethostbyname. It doesn't take
+        # its callback as a keyword argument.
+        gethostbyname = getattr(self.channel, "gethostbyname", None)
+        if gethostbyname is not None:
+            fut = Future()  # type: Future[Tuple[Any, Any]]
+            gethostbyname(
+                host, family, lambda result, error: fut.set_result((result, error))
+            )
+            result, error = yield fut
+            if error:
+                raise self._resolve_error(error, host)
+            return self._result_addresses(result)
+
+        # pycares 5 removed gethostbyname. Use its query_a/query_aaaa API
+        # instead.
+        query_a = getattr(self.channel, "query_a", None)
+        query_aaaa = getattr(self.channel, "query_aaaa", None)
+        if query_a is None and query_aaaa is None:
+            raise OSError("pycares does not provide a supported query API")
+
+        methods = []
+        if query_a is not None and family in (socket.AF_UNSPEC, socket.AF_INET):
+            methods.append(query_a)
+        if query_aaaa is not None and family in (socket.AF_UNSPEC, socket.AF_INET6):
+            methods.append(query_aaaa)
+        if not methods:
+            raise OSError("unsupported address family %d" % family)
+
+        futures = []
+        for method in methods:
+            fut = Future()  # type: Future[Tuple[Any, Any]]
+            method(host, lambda result, error, fut=fut: fut.set_result((result, error)))
+            futures.append(fut)
+        results = yield futures
+
+        addresses = []  # type: List[str]
+        errors = []  # type: List[Any]
+        for result, error in results:
+            if error:
+                errors.append(error)
+            elif result is not None:
+                addresses.extend(self._result_addresses(result))
+        if not addresses and errors:
+            raise self._resolve_error(errors[0], host)
+        return addresses
+
+    def _result_addresses(self, result: "Any") -> "List[str]":
+        addresses = getattr(result, "addresses", None)
+        if addresses is not None:
+            return list(addresses)
+        return list(result)
+
+    def _resolve_error(self, error: "Any", host: str) -> OSError:
+        try:
+            message = pycares.errno.strerror(error)
+        except (AttributeError, TypeError):
+            message = str(error)
+        return OSError(
+            "C-Ares returned error %s: %s while resolving %s" % (error, message, host)
+        )
