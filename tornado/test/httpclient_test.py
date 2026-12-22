@@ -622,7 +622,12 @@ X-XSS-Protection: 1;
         with self.assertRaises((ValueError, HTTPError)) as context:  # type: ignore
             request = HTTPRequest(url, network_interface="not-interface-or-ip")
             yield self.http_client.fetch(request)
-        self.assertIn("not-interface-or-ip", str(context.exception))
+        # Newer versions of libcurl report a generic connection error instead
+        # of including the interface name in the message.
+        if isinstance(context.exception, HTTPError):
+            self.assertEqual(context.exception.code, 599)
+        else:
+            self.assertIn("not-interface-or-ip", str(context.exception))
 
     def test_all_methods(self):
         for method in ["GET", "DELETE", "OPTIONS"]:
