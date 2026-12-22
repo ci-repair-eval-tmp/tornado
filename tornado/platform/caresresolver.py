@@ -66,11 +66,17 @@ class CaresResolver(Resolver):
         if is_valid_ip(host):
             addresses = [host]
         else:
-            # gethostbyname doesn't take callback as a kwarg
             fut = Future()  # type: Future[Tuple[Any, Any]]
-            self.channel.gethostbyname(
-                host, family, lambda result, error: fut.set_result((result, error))
-            )
+
+            def callback(result: "Any", error: "Any") -> None:
+                fut.set_result((result, error))
+
+            # The callbacks don't accept keyword arguments.
+            if hasattr(self.channel, "gethostbyname"):
+                self.channel.gethostbyname(host, family, callback)
+            else:
+                # pycares 5.0 removed gethostbyname in favor of query.
+                self.channel.query(host, family, callback)
             result, error = yield fut
             if error:
                 raise OSError(
