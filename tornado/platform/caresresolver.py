@@ -2,6 +2,7 @@ import pycares  # type: ignore
 import socket
 
 from tornado.concurrent import Future
+from tornado.escape import to_unicode
 from tornado import gen
 from tornado.ioloop import IOLoop
 from tornado.netutil import Resolver, is_valid_ip
@@ -19,11 +20,8 @@ class CaresResolver(Resolver):
     same results as the system resolver, but can be used for non-blocking
     resolution when threads cannot be used.
 
-    ``pycares`` will not return a mix of ``AF_INET`` and ``AF_INET6`` when
-    ``family`` is ``AF_UNSPEC``, so it is only recommended for use in
-    ``AF_INET`` (i.e. IPv4).  This is the default for
-    ``tornado.simple_httpclient``, but other libraries may default to
-    ``AF_UNSPEC``.
+    When ``family`` is ``AF_UNSPEC``, the results may include both
+    ``AF_INET`` and ``AF_INET6`` addresses.
 
     .. versionchanged:: 5.0
        The ``io_loop`` argument (deprecated since version 4.1) has been removed.
@@ -65,6 +63,31 @@ class CaresResolver(Resolver):
     ) -> "Generator[Any, Any, List[Tuple[int, Any]]]":
         if is_valid_ip(host):
             addresses = [host]
+        elif hasattr(self.channel, "getaddrinfo"):
+            fut = Future()  # type: Future[Tuple[Any, Any]]
+            self.channel.getaddrinfo(
+                host,
+                port,
+                lambda result, error: fut.set_result((result, error)),
+                family=family,
+            )
+            result, error = yield fut
+            if error:
+                raise OSError(
+                    "C-Ares returned error %s: %s while resolving %s"
+                    % (error, pycares.errno.strerror(error), host)
+                )
+            addrinfo = []
+            for address in result:
+                address_family = typing.cast(int, address.family)
+                if family != socket.AF_UNSPEC and family != address_family:
+                    raise OSError(
+                        "Requested socket family %d but got %d"
+                        % (family, address_family)
+                    )
+                addr = address.addr
+                addrinfo.append((address_family, (to_unicode(addr[0]), addr[1])))
+            return addrinfo
         else:
             # gethostbyname doesn't take callback as a kwarg
             fut = Future()  # type: Future[Tuple[Any, Any]]
