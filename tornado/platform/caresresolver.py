@@ -66,10 +66,16 @@ class CaresResolver(Resolver):
         if is_valid_ip(host):
             addresses = [host]
         else:
-            # gethostbyname doesn't take callback as a kwarg
+            # pycares removed Channel.gethostbyname in favor of getaddrinfo.
+            # The callback is passed positionally because older versions of
+            # getaddrinfo don't accept it as a keyword argument.
             fut = Future()  # type: Future[Tuple[Any, Any]]
-            self.channel.gethostbyname(
-                host, family, lambda result, error: fut.set_result((result, error))
+            self.channel.getaddrinfo(
+                host,
+                port,
+                lambda result, error: fut.set_result((result, error)),
+                family=family,
+                type=socket.SOCK_STREAM,
             )
             result, error = yield fut
             if error:
@@ -77,7 +83,7 @@ class CaresResolver(Resolver):
                     "C-Ares returned error %s: %s while resolving %s"
                     % (error, pycares.errno.strerror(error), host)
                 )
-            addresses = result.addresses
+            addresses = [entry.addr[0] for entry in result]
         addrinfo = []
         for address in addresses:
             if "." in address:
