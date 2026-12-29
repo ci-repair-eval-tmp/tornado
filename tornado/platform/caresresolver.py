@@ -66,18 +66,69 @@ class CaresResolver(Resolver):
         if is_valid_ip(host):
             addresses = [host]
         else:
-            # gethostbyname doesn't take callback as a kwarg
             fut = Future()  # type: Future[Tuple[Any, Any]]
-            self.channel.gethostbyname(
-                host, family, lambda result, error: fut.set_result((result, error))
-            )
+
+            def callback(*args: typing.Any, **kwargs: typing.Any) -> None:
+                if len(args) >= 2:
+                    result, error = args[0], args[1]
+                else:
+                    result = kwargs.get("result", args[0] if args else None)
+                    error = kwargs.get("error")
+                # pycares has used both (result, error) and (error, result)
+                # callback conventions in different releases.  The error is
+                # always an integer ares error code (or None).
+                if error is not None and not isinstance(error, int):
+                    result, error = error, result
+                fut.set_result((result, error))
+
+            # gethostbyname was removed in pycares 5.  getaddrinfo is the
+            # supported lookup API and works with older pycares releases too.
+            self.channel.getaddrinfo(host, port, callback, family=family)
             result, error = yield fut
             if error:
+                errno_module = getattr(pycares, "errno", None)
+                error_text = (
+                    errno_module.strerror(error)
+                    if errno_module is not None
+                    else str(error)
+                )
                 raise OSError(
                     "C-Ares returned error %s: %s while resolving %s"
-                    % (error, pycares.errno.strerror(error), host)
+                    % (error, error_text, host)
                 )
-            addresses = result.addresses
+            nodes = getattr(result, "nodes", None)
+            if nodes is None:
+                nodes = getattr(result, "addrinfo", None)
+            if nodes is None and isinstance(result, (list, tuple)):
+                nodes = result
+            if nodes is None and hasattr(result, "family") and hasattr(result, "addr"):
+                nodes = [result]
+            if nodes is not None:
+                addrinfo = []
+                for node in nodes:
+                    if isinstance(node, dict):
+                        address_family = node.get("family", socket.AF_UNSPEC)
+                        address = node.get("addr")
+                    else:
+                        address_family = getattr(node, "family", socket.AF_UNSPEC)
+                        address = getattr(node, "addr", node)
+                    if address_family is None:
+                        address_family = socket.AF_UNSPEC
+                    if isinstance(address, tuple):
+                        address = address[0]
+                    if family != socket.AF_UNSPEC and family != address_family:
+                        raise OSError(
+                            "Requested socket family %d but got %d"
+                            % (family, address_family)
+                        )
+                    if address_family == socket.AF_UNSPEC:
+                        if "." in address:
+                            address_family = socket.AF_INET
+                        elif ":" in address:
+                            address_family = socket.AF_INET6
+                    addrinfo.append((typing.cast(int, address_family), (address, port)))
+                return addrinfo
+            addresses = getattr(result, "addresses", result)
         addrinfo = []
         for address in addresses:
             if "." in address:
