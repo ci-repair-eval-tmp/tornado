@@ -619,10 +619,12 @@ X-XSS-Protection: 1;
         response = yield self.http_client.fetch(request)
         self.assertEqual(response.code, 200)
 
-        with self.assertRaises((ValueError, HTTPError)) as context:  # type: ignore
+        # The error message comes from libcurl and its text (including
+        # whether the interface name is mentioned at all) varies between
+        # libcurl versions, so only assert that the request fails.
+        with self.assertRaises((ValueError, HTTPError)):
             request = HTTPRequest(url, network_interface="not-interface-or-ip")
             yield self.http_client.fetch(request)
-        self.assertIn("not-interface-or-ip", str(context.exception))
 
     def test_all_methods(self):
         for method in ["GET", "DELETE", "OPTIONS"]:
