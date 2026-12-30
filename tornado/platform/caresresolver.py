@@ -59,13 +59,96 @@ class CaresResolver(Resolver):
             write_fd = fd
         self.channel.process_fd(read_fd, write_fd)
 
+    def _cares_error(self, error: typing.Any, host: str) -> OSError:
+        try:
+            message = pycares.errno.strerror(error)
+        except Exception:
+            message = str(error)
+        return OSError(
+            "C-Ares returned error %s: %s while resolving %s" % (error, message, host)
+        )
+
+    def _extract_addresses(self, result: typing.Any) -> "List[str]":
+        """Extract address strings from a pycares result object."""
+        if result is None:
+            return []
+        nodes = getattr(result, "nodes", None)
+        if nodes is None:
+            addresses = getattr(result, "addresses", None)
+            if addresses is not None:
+                if isinstance(addresses, (str, bytes)):
+                    addresses = [addresses]
+                result_addresses = []
+                for address in addresses:
+                    if isinstance(address, tuple) and address:
+                        address = address[0]
+                    if isinstance(address, bytes):
+                        address = address.decode()
+                    result_addresses.append(address)
+                return result_addresses
+            nodes = result
+        if not isinstance(nodes, (list, tuple)):
+            nodes = [nodes]
+        addresses = []
+        for node in nodes:
+            if isinstance(node, str):
+                addresses.append(node)
+                continue
+            address = getattr(node, "address", None)
+            if address is None:
+                address = getattr(node, "sockaddr", None)
+            if address is None:
+                address = getattr(node, "addr", None)
+            if address is None and isinstance(node, (list, tuple)):
+                if len(node) >= 5:
+                    address = node[4]
+                elif len(node) >= 2:
+                    address = node[1]
+                elif len(node) == 1:
+                    address = node[0]
+            if isinstance(address, tuple) and address:
+                address = address[0]
+            if isinstance(address, bytes):
+                address = address.decode()
+            if address:
+                addresses.append(address)
+        return addresses
+
+    @gen.coroutine
+    def _query_addresses(
+        self, host: str, family: int
+    ) -> "Generator[Any, Any, List[str]]":
+        # pycares versions without getaddrinfo can use query for A/AAAA.
+        query_types = []
+        if family in (socket.AF_UNSPEC, socket.AF_INET):
+            query_types.append(getattr(pycares, "ARES_QUERY_A", 1))
+        if family in (socket.AF_UNSPEC, socket.AF_INET6):
+            query_types.append(getattr(pycares, "ARES_QUERY_AAAA", 28))
+        addresses = []  # type: List[str]
+        last_error = None
+        for query_type in query_types:
+            fut = Future()  # type: Future[Tuple[Any, Any]]
+            self.channel.query(
+                host,
+                query_type,
+                lambda result, error: fut.set_result((result, error)),
+            )
+            result, error = yield fut
+            if error:
+                last_error = error
+            elif result is not None:
+                addresses.extend(self._extract_addresses(result))
+        if not addresses and last_error is not None:
+            raise self._cares_error(last_error, host)
+        return addresses
+
     @gen.coroutine
     def resolve(
         self, host: str, port: int, family: int = 0
     ) -> "Generator[Any, Any, List[Tuple[int, Any]]]":
         if is_valid_ip(host):
             addresses = [host]
-        else:
+        elif hasattr(self.channel, "gethostbyname"):
             # gethostbyname doesn't take callback as a kwarg
             fut = Future()  # type: Future[Tuple[Any, Any]]
             self.channel.gethostbyname(
@@ -73,11 +156,41 @@ class CaresResolver(Resolver):
             )
             result, error = yield fut
             if error:
-                raise OSError(
-                    "C-Ares returned error %s: %s while resolving %s"
-                    % (error, pycares.errno.strerror(error), host)
-                )
+                raise self._cares_error(error, host)
             addresses = result.addresses
+        else:
+            addresses = []
+            if hasattr(self.channel, "query"):
+                try:
+                    addresses = yield self._query_addresses(host, family)
+                except TypeError:
+                    # The pycares API may have changed again; try getaddrinfo.
+                    addresses = []
+            if not addresses and hasattr(self.channel, "getaddrinfo"):
+                fut = Future()  # type: Future[Tuple[Any, Any]]
+                try:
+                    self.channel.getaddrinfo(
+                        host,
+                        port,
+                        lambda result, error: fut.set_result((result, error)),
+                    )
+                except TypeError:
+                    pass
+                else:
+                    result, error = yield fut
+                    if error:
+                        raise self._cares_error(error, host)
+                    addresses = self._extract_addresses(result)
+            if not addresses:
+                # Last resort for pycares versions that no longer expose a
+                # usable hostname resolution API.
+                raw_addrinfo = yield self.io_loop.run_in_executor(
+                    None, socket.getaddrinfo, host, port, family, socket.SOCK_STREAM
+                )
+                result = []
+                for info in raw_addrinfo:
+                    result.append((typing.cast(int, info[0]), info[4]))
+                return result
         addrinfo = []
         for address in addresses:
             if "." in address:
@@ -87,8 +200,8 @@ class CaresResolver(Resolver):
             else:
                 address_family = socket.AF_UNSPEC
             if family != socket.AF_UNSPEC and family != address_family:
-                raise OSError(
-                    "Requested socket family %d but got %d" % (family, address_family)
-                )
+                continue
             addrinfo.append((typing.cast(int, address_family), (address, port)))
+        if not addrinfo:
+            raise OSError("No addresses found while resolving %s" % host)
         return addrinfo
