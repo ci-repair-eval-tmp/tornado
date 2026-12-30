@@ -484,12 +484,25 @@ class CurlAsyncHTTPClient(AsyncHTTPClient):
                 raise ValueError("Body must be None for GET request")
             request_buffer = BytesIO(utf8(request.body or ""))
 
+            def seek(offset: int, origin: int) -> int:
+                # Called by libcurl when it needs to rewind the request body
+                # (e.g. to follow a redirect). Returns CURL_SEEKFUNC_OK.
+                request_buffer.seek(offset, origin)
+                return 0
+
             def ioctl(cmd: int) -> None:
                 if cmd == curl.IOCMD_RESTARTREAD:  # type: ignore
                     request_buffer.seek(0)
 
             curl.setopt(pycurl.READFUNCTION, request_buffer.read)
-            curl.setopt(pycurl.IOCTLFUNCTION, ioctl)
+            # The IOCTL callback is deprecated in newer versions of pycurl (it
+            # emits a deprecation warning), so use the SEEK callback instead
+            # when it is available.
+            seek_function = getattr(pycurl, "SEEKFUNCTION", None)
+            if seek_function is not None:
+                curl.setopt(seek_function, seek)
+            else:
+                curl.setopt(pycurl.IOCTLFUNCTION, ioctl)
             if request.method == "POST":
                 curl.setopt(pycurl.POSTFIELDSIZE, len(request.body or ""))
             else:
