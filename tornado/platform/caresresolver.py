@@ -65,6 +65,30 @@ class CaresResolver(Resolver):
     ) -> "Generator[Any, Any, List[Tuple[int, Any]]]":
         if is_valid_ip(host):
             addresses = [host]
+        elif hasattr(self.channel, "getaddrinfo"):
+            # pycares 5.0 removed gethostbyname in favor of getaddrinfo.
+            fut = Future()  # type: Future[Tuple[Any, Any]]
+            self.channel.getaddrinfo(
+                host,
+                port,
+                family=family,
+                callback=lambda result, error: fut.set_result((result, error)),
+            )
+            result, error = yield fut
+            if error:
+                raise OSError(
+                    "C-Ares returned error %s: %s while resolving %s"
+                    % (error, pycares.errno.strerror(error), host)
+                )
+            addrinfo = []
+            for node in result.nodes:
+                address = node.addr
+                if isinstance(address, tuple):
+                    address = address[0]
+                if isinstance(address, bytes):
+                    address = address.decode("ascii")
+                addrinfo.append((node.family, (address, port)))
+            return addrinfo
         else:
             # gethostbyname doesn't take callback as a kwarg
             fut = Future()  # type: Future[Tuple[Any, Any]]
