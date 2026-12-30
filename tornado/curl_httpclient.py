@@ -270,6 +270,15 @@ class CurlAsyncHTTPClient(AsyncHTTPClient):
         buffer = info["buffer"]
         if curl_error:
             assert curl_message is not None
+            request = info["request"]
+            if (
+                curl_error == pycurl.E_INTERFACE_FAILED
+                and request.network_interface
+                and request.network_interface not in curl_message
+            ):
+                # Newer versions of libcurl omit the interface name from this
+                # error message; add it back so the failure is identifiable.
+                curl_message = "%s (%r)" % (curl_message, request.network_interface)
             error = CurlError(curl_error, curl_message)  # type: Optional[CurlError]
             assert error is not None
             code = error.code
@@ -484,12 +493,25 @@ class CurlAsyncHTTPClient(AsyncHTTPClient):
                 raise ValueError("Body must be None for GET request")
             request_buffer = BytesIO(utf8(request.body or ""))
 
-            def ioctl(cmd: int) -> None:
-                if cmd == curl.IOCMD_RESTARTREAD:  # type: ignore
-                    request_buffer.seek(0)
-
             curl.setopt(pycurl.READFUNCTION, request_buffer.read)
-            curl.setopt(pycurl.IOCTLFUNCTION, ioctl)
+            if hasattr(pycurl, "SEEKFUNCTION"):
+                # IOCTLFUNCTION is deprecated in favor of SEEKFUNCTION (which
+                # maps to libcurl's CURLOPT_SEEKFUNCTION).
+                def seek(offset: int, origin: int) -> int:
+                    try:
+                        request_buffer.seek(offset, origin)
+                    except (OSError, ValueError):
+                        return pycurl.SEEKFUNC_FAIL
+                    return pycurl.SEEKFUNC_OK
+
+                curl.setopt(pycurl.SEEKFUNCTION, seek)
+            else:
+
+                def ioctl(cmd: int) -> None:
+                    if cmd == pycurl.IOCMD_RESTARTREAD:
+                        request_buffer.seek(0)
+
+                curl.setopt(pycurl.IOCTLFUNCTION, ioctl)
             if request.method == "POST":
                 curl.setopt(pycurl.POSTFIELDSIZE, len(request.body or ""))
             else:
