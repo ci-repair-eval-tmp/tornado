@@ -484,12 +484,24 @@ class CurlAsyncHTTPClient(AsyncHTTPClient):
                 raise ValueError("Body must be None for GET request")
             request_buffer = BytesIO(utf8(request.body or ""))
 
+            def seek(offset: int, origin: int) -> int:
+                try:
+                    request_buffer.seek(offset, origin)
+                except (OSError, ValueError):
+                    return pycurl.SEEKFUNC_FAIL
+                return pycurl.SEEKFUNC_OK
+
             def ioctl(cmd: int) -> None:
-                if cmd == curl.IOCMD_RESTARTREAD:  # type: ignore
+                if cmd == pycurl.IOCMD_RESTARTREAD:
                     request_buffer.seek(0)
 
             curl.setopt(pycurl.READFUNCTION, request_buffer.read)
-            curl.setopt(pycurl.IOCTLFUNCTION, ioctl)
+            if hasattr(pycurl, "SEEKFUNCTION"):
+                curl.setopt(pycurl.SEEKFUNCTION, seek)
+            else:
+                # Old versions of pycurl/libcurl only support the deprecated
+                # ioctl callback.
+                curl.setopt(pycurl.IOCTLFUNCTION, ioctl)
             if request.method == "POST":
                 curl.setopt(pycurl.POSTFIELDSIZE, len(request.body or ""))
             else:

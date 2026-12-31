@@ -7,9 +7,75 @@ from tornado.ioloop import IOLoop
 from tornado.netutil import Resolver, is_valid_ip
 
 import typing
+from typing import Any, Generator, List, Tuple
 
 if typing.TYPE_CHECKING:
-    from typing import Generator, Any, List, Tuple, Dict  # noqa: F401
+    from typing import Dict  # noqa: F401
+
+
+def _cares_error_message(error: Any) -> str:
+    """Get a human-readable message for a pycares error code."""
+    try:
+        return pycares.errno.strerror(error)
+    except (AttributeError, TypeError, ValueError):
+        return str(error)
+
+
+def _family_for_address(address: str) -> int:
+    """Return the socket family implied by an IP address string."""
+    if "." in address:
+        return socket.AF_INET
+    if ":" in address:
+        return socket.AF_INET6
+    return socket.AF_UNSPEC
+
+
+def _getaddrinfo_addresses(result: Any) -> List[Tuple[int, str]]:
+    """Convert a pycares getaddrinfo result to (family, address) pairs."""
+    nodes = getattr(result, "nodes", None)
+    if nodes is None:
+        nodes = getattr(result, "addresses", None)
+    if nodes is None:
+        nodes = result if isinstance(result, (list, tuple)) else [result]
+    addresses = []
+    for node in nodes:
+        if isinstance(node, str):
+            family = _family_for_address(node)
+            address = node  # type: Any
+        elif isinstance(node, (list, tuple)):
+            if len(node) >= 5:
+                family, _, _, _, address = node[:5]
+            elif len(node) == 2:
+                family, address = node
+            else:
+                continue
+        else:
+            family = getattr(node, "ai_family", getattr(node, "family", None))
+            address = getattr(node, "ai_addr", None)
+            if address is None:
+                address = getattr(node, "sockaddr", None)
+            if address is None:
+                address = getattr(node, "address", None)
+        if isinstance(address, (list, tuple)):
+            if not address:
+                continue
+            address = address[0]
+        elif isinstance(address, (bytes, bytearray)):
+            try:
+                if len(address) == 4:
+                    address = socket.inet_ntop(socket.AF_INET, bytes(address))
+                elif len(address) == 16:
+                    address = socket.inet_ntop(socket.AF_INET6, bytes(address))
+                else:
+                    continue
+            except (OSError, ValueError):
+                continue
+        if not isinstance(address, str):
+            continue
+        if family is None:
+            family = _family_for_address(address)
+        addresses.append((int(family), address))
+    return addresses
 
 
 class CaresResolver(Resolver):
@@ -64,28 +130,42 @@ class CaresResolver(Resolver):
         self, host: str, port: int, family: int = 0
     ) -> "Generator[Any, Any, List[Tuple[int, Any]]]":
         if is_valid_ip(host):
-            addresses = [host]
+            addresses = [(_family_for_address(host), host)]
         else:
-            # gethostbyname doesn't take callback as a kwarg
             fut = Future()  # type: Future[Tuple[Any, Any]]
-            self.channel.gethostbyname(
-                host, family, lambda result, error: fut.set_result((result, error))
-            )
-            result, error = yield fut
-            if error:
-                raise OSError(
-                    "C-Ares returned error %s: %s while resolving %s"
-                    % (error, pycares.errno.strerror(error), host)
+            if hasattr(self.channel, "getaddrinfo"):
+                # pycares 5 removed gethostbyname in favor of getaddrinfo.
+                self.channel.getaddrinfo(
+                    host,
+                    port,
+                    lambda result, error: fut.set_result((result, error)),
+                    family=family,
+                    type=socket.SOCK_STREAM,
                 )
-            addresses = result.addresses
-        addrinfo = []
-        for address in addresses:
-            if "." in address:
-                address_family = socket.AF_INET
-            elif ":" in address:
-                address_family = socket.AF_INET6
+                result, error = yield fut
+                if error:
+                    raise OSError(
+                        "C-Ares returned error %s: %s while resolving %s"
+                        % (error, _cares_error_message(error), host)
+                    )
+                addresses = _getaddrinfo_addresses(result)
             else:
-                address_family = socket.AF_UNSPEC
+                # gethostbyname doesn't take callback as a kwarg
+                self.channel.gethostbyname(
+                    host, family, lambda result, error: fut.set_result((result, error))
+                )
+                result, error = yield fut
+                if error:
+                    raise OSError(
+                        "C-Ares returned error %s: %s while resolving %s"
+                        % (error, _cares_error_message(error), host)
+                    )
+                addresses = [
+                    (_family_for_address(address), address)
+                    for address in result.addresses
+                ]
+        addrinfo = []
+        for address_family, address in addresses:
             if family != socket.AF_UNSPEC and family != address_family:
                 raise OSError(
                     "Requested socket family %d but got %d" % (family, address_family)
