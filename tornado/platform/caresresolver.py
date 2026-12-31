@@ -66,18 +66,41 @@ class CaresResolver(Resolver):
         if is_valid_ip(host):
             addresses = [host]
         else:
-            # gethostbyname doesn't take callback as a kwarg
             fut = Future()  # type: Future[Tuple[Any, Any]]
-            self.channel.gethostbyname(
-                host, family, lambda result, error: fut.set_result((result, error))
-            )
-            result, error = yield fut
-            if error:
-                raise OSError(
-                    "C-Ares returned error %s: %s while resolving %s"
-                    % (error, pycares.errno.strerror(error), host)
+            getaddrinfo = getattr(self.channel, "getaddrinfo", None)
+            if getaddrinfo is not None:
+                getaddrinfo(
+                    host,
+                    port,
+                    callback=lambda result, error: fut.set_result((result, error)),
+                    family=family,
                 )
-            addresses = result.addresses
+                result, error = yield fut
+                if error:
+                    raise OSError(
+                        "C-Ares returned error %s: %s while resolving %s"
+                        % (error, pycares.errno.strerror(error), host)
+                    )
+                addresses = []
+                for info in result:
+                    if hasattr(info, "sockaddr"):
+                        sockaddr = info.sockaddr
+                    else:
+                        sockaddr = info[4]
+                    if sockaddr is not None:
+                        addresses.append(sockaddr[0])
+            else:
+                # Compatibility with pycares versions that predate getaddrinfo.
+                self.channel.gethostbyname(
+                    host, family, lambda result, error: fut.set_result((result, error))
+                )
+                result, error = yield fut
+                if error:
+                    raise OSError(
+                        "C-Ares returned error %s: %s while resolving %s"
+                        % (error, pycares.errno.strerror(error), host)
+                    )
+                addresses = result.addresses
         addrinfo = []
         for address in addresses:
             if "." in address:

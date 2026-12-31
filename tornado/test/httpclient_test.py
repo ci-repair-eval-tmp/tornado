@@ -622,7 +622,14 @@ X-XSS-Protection: 1;
         with self.assertRaises((ValueError, HTTPError)) as context:  # type: ignore
             request = HTTPRequest(url, network_interface="not-interface-or-ip")
             yield self.http_client.fetch(request)
-        self.assertIn("not-interface-or-ip", str(context.exception))
+        message = str(context.exception)
+        # Newer versions of libcurl report a generic bind failure without
+        # including the invalid interface name in the error message.
+        self.assertTrue(
+            "not-interface-or-ip" in message
+            or "Failed binding local connection end" in message,
+            message,
+        )
 
     def test_all_methods(self):
         for method in ["GET", "DELETE", "OPTIONS"]:
