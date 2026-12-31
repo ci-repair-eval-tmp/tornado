@@ -65,7 +65,8 @@ class CaresResolver(Resolver):
     ) -> "Generator[Any, Any, List[Tuple[int, Any]]]":
         if is_valid_ip(host):
             addresses = [host]
-        else:
+        elif hasattr(self.channel, "gethostbyname"):
+            # pycares < 5
             # gethostbyname doesn't take callback as a kwarg
             fut = Future()  # type: Future[Tuple[Any, Any]]
             self.channel.gethostbyname(
@@ -78,6 +79,39 @@ class CaresResolver(Resolver):
                     % (error, pycares.errno.strerror(error), host)
                 )
             addresses = result.addresses
+        else:
+            # pycares 5 removed gethostbyname in favor of getaddrinfo.
+            fut = Future()  # type: Future[Tuple[Any, Any]]
+            self.channel.getaddrinfo(
+                host, port, lambda result, error: fut.set_result((result, error))
+            )
+            result, error = yield fut
+            if error:
+                raise OSError(
+                    "C-Ares returned error %s: %s while resolving %s"
+                    % (error, pycares.errno.strerror(error), host)
+                )
+            if hasattr(result, "nodes"):
+                result = result.nodes
+            if hasattr(result, "family"):
+                result = [result]
+            addrinfo = []
+            for info in result:
+                if hasattr(info, "family"):
+                    info_family = typing.cast(int, info.family)
+                    address = info.addr
+                else:
+                    info_family = typing.cast(int, info[0])
+                    address = info[4][0]
+                if isinstance(address, tuple):
+                    address = address[0]
+                if isinstance(address, bytes):
+                    address = address.decode("ascii")
+                if family != socket.AF_UNSPEC and family != info_family:
+                    continue
+                addrinfo.append((info_family, (typing.cast(str, address), port)))
+            return addrinfo
+
         addrinfo = []
         for address in addresses:
             if "." in address:
