@@ -65,18 +65,41 @@ class CaresResolver(Resolver):
     ) -> "Generator[Any, Any, List[Tuple[int, Any]]]":
         if is_valid_ip(host):
             addresses = [host]
+            use_getaddrinfo = False
         else:
-            # gethostbyname doesn't take callback as a kwarg
             fut = Future()  # type: Future[Tuple[Any, Any]]
-            self.channel.gethostbyname(
-                host, family, lambda result, error: fut.set_result((result, error))
-            )
+            # pycares 5.0 removed gethostbyname in favor of getaddrinfo.
+            use_getaddrinfo = not hasattr(self.channel, "gethostbyname")
+            if use_getaddrinfo:
+                self.channel.getaddrinfo(
+                    host,
+                    port,
+                    lambda result, error: fut.set_result((result, error)),
+                    type=socket.SOCK_STREAM,
+                    family=family,
+                )
+            else:
+                # gethostbyname doesn't take callback as a kwarg
+                self.channel.gethostbyname(
+                    host, family, lambda result, error: fut.set_result((result, error))
+                )
             result, error = yield fut
             if error:
                 raise OSError(
                     "C-Ares returned error %s: %s while resolving %s"
                     % (error, pycares.errno.strerror(error), host)
                 )
+            if use_getaddrinfo:
+                addrinfo = []
+                for node in getattr(result, "nodes", result):
+                    node_family = getattr(node, "ai_family", None)
+                    if node_family is None:
+                        node_family = node.family
+                    sockaddr = getattr(node, "ai_addr", None)
+                    if sockaddr is None:
+                        sockaddr = node.addr
+                    addrinfo.append((node_family, (sockaddr[0], port)))
+                return addrinfo
             addresses = result.addresses
         addrinfo = []
         for address in addresses:
