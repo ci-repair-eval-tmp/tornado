@@ -19,10 +19,9 @@ class CaresResolver(Resolver):
     same results as the system resolver, but can be used for non-blocking
     resolution when threads cannot be used.
 
-    ``pycares`` will not return a mix of ``AF_INET`` and ``AF_INET6`` when
-    ``family`` is ``AF_UNSPEC``, so it is only recommended for use in
-    ``AF_INET`` (i.e. IPv4).  This is the default for
-    ``tornado.simple_httpclient``, but other libraries may default to
+    ``pycares`` may return a mix of ``AF_INET`` and ``AF_INET6`` when
+    ``family`` is ``AF_UNSPEC``.  ``AF_INET`` (i.e. IPv4) is the default
+    for ``tornado.simple_httpclient``, but other libraries may default to
     ``AF_UNSPEC``.
 
     .. versionchanged:: 5.0
@@ -66,10 +65,12 @@ class CaresResolver(Resolver):
         if is_valid_ip(host):
             addresses = [host]
         else:
-            # gethostbyname doesn't take callback as a kwarg
             fut = Future()  # type: Future[Tuple[Any, Any]]
-            self.channel.gethostbyname(
-                host, family, lambda result, error: fut.set_result((result, error))
+            self.channel.getaddrinfo(
+                host,
+                port,
+                lambda result, error: fut.set_result((result, error)),
+                family=family,
             )
             result, error = yield fut
             if error:
@@ -77,7 +78,8 @@ class CaresResolver(Resolver):
                     "C-Ares returned error %s: %s while resolving %s"
                     % (error, pycares.errno.strerror(error), host)
                 )
-            addresses = result.addresses
+            entries = getattr(result, "addrinfo", result)
+            addresses = [entry.address for entry in entries]
         addrinfo = []
         for address in addresses:
             if "." in address:
