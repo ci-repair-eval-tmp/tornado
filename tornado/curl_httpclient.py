@@ -270,6 +270,13 @@ class CurlAsyncHTTPClient(AsyncHTTPClient):
         buffer = info["buffer"]
         if curl_error:
             assert curl_message is not None
+            if info["request"].network_interface:
+                # libcurl doesn't always include the interface in its error
+                # messages, so add it to aid in debugging.
+                curl_message = "%s (network_interface: %s)" % (
+                    curl_message,
+                    info["request"].network_interface,
+                )
             error = CurlError(curl_error, curl_message)  # type: Optional[CurlError]
             assert error is not None
             code = error.code
@@ -484,12 +491,15 @@ class CurlAsyncHTTPClient(AsyncHTTPClient):
                 raise ValueError("Body must be None for GET request")
             request_buffer = BytesIO(utf8(request.body or ""))
 
-            def ioctl(cmd: int) -> None:
-                if cmd == curl.IOCMD_RESTARTREAD:  # type: ignore
-                    request_buffer.seek(0)
+            def seek(offset: int, origin: int) -> int:
+                try:
+                    request_buffer.seek(offset, origin)
+                except (OSError, ValueError):
+                    return pycurl.SEEKFUNC_FAIL
+                return pycurl.SEEKFUNC_OK
 
             curl.setopt(pycurl.READFUNCTION, request_buffer.read)
-            curl.setopt(pycurl.IOCTLFUNCTION, ioctl)
+            curl.setopt(pycurl.SEEKFUNCTION, seek)
             if request.method == "POST":
                 curl.setopt(pycurl.POSTFIELDSIZE, len(request.body or ""))
             else:
