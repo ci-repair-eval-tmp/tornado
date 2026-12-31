@@ -66,18 +66,56 @@ class CaresResolver(Resolver):
         if is_valid_ip(host):
             addresses = [host]
         else:
-            # gethostbyname doesn't take callback as a kwarg
             fut = Future()  # type: Future[Tuple[Any, Any]]
-            self.channel.gethostbyname(
-                host, family, lambda result, error: fut.set_result((result, error))
-            )
-            result, error = yield fut
-            if error:
-                raise OSError(
-                    "C-Ares returned error %s: %s while resolving %s"
-                    % (error, pycares.errno.strerror(error), host)
-                )
-            addresses = result.addresses
+
+            def callback(result: typing.Any, error: typing.Any) -> None:
+                fut.set_result((result, error))
+
+            if hasattr(self.channel, "gethostbyname"):
+                # gethostbyname doesn't take callback as a kwarg
+                self.channel.gethostbyname(host, family, callback)
+                result, error = yield fut
+                if error:
+                    raise OSError(
+                        "C-Ares returned error %s: %s while resolving %s"
+                        % (error, pycares.errno.strerror(error), host)
+                    )
+                addresses = result.addresses
+            else:
+                # pycares 5 removes gethostbyname in favor of getaddrinfo.
+                self.channel.getaddrinfo(host, port, callback=callback, family=family)
+                result, error = yield fut
+                if error:
+                    raise OSError(
+                        "C-Ares returned error %s: %s while resolving %s"
+                        % (error, pycares.errno.strerror(error), host)
+                    )
+                if hasattr(result, "nodes"):
+                    nodes = result.nodes
+                elif isinstance(result, tuple) and len(result) == 5:
+                    nodes = [result]
+                else:
+                    nodes = result
+                addrinfo = []
+                for node in nodes:
+                    if hasattr(node, "family"):
+                        address_family = int(node.family)
+                        address = node.addr
+                    else:
+                        # Some pycares versions return socket-style tuples.
+                        address_family = int(node[0])
+                        address = node[-1]
+                    if isinstance(address, tuple):
+                        address = address[0]
+                    if isinstance(address, bytes):
+                        address = address.decode("ascii")
+                    if family != socket.AF_UNSPEC and family != address_family:
+                        raise OSError(
+                            "Requested socket family %d but got %d"
+                            % (family, address_family)
+                        )
+                    addrinfo.append((typing.cast(int, address_family), (address, port)))
+                return addrinfo
         addrinfo = []
         for address in addresses:
             if "." in address:
